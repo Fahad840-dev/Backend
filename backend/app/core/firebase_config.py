@@ -12,5 +12,6 @@ except ValueError:
 def verify_firebase_token(id_token: str):
     return auth.verify_id_token(
         id_token,
-        app=firebase_app
+        app=firebase_app,
+        check_revoked=True
     )

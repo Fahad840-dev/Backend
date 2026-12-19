@@ -80,9 +80,78 @@ CREATE TABLE IF NOT EXISTS login_attempts (
     attempted_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS ev_vehicles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    model_name TEXT NOT NULL,
+    year INTEGER,
+    plate_number TEXT,
+    battery_soh INTEGER NOT NULL DEFAULT 96
+        CHECK(battery_soh BETWEEN 1 AND 100),
+    range_km INTEGER NOT NULL DEFAULT 410
+        CHECK(range_km >= 1),
+    location TEXT NOT NULL DEFAULT 'Lahore',
+    image_key TEXT NOT NULL DEFAULT 'byd-atto-3'
+        CHECK(image_key IN ('byd-atto-3', 'mg-zs-ev', 'deepal-s07', 'byd-seal')),
+    color_hex TEXT NOT NULL DEFAULT '#ef4444',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id)
+        REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS service_issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    vehicle_id INTEGER,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general'
+        CHECK(category IN (
+            'battery', 'brakes', 'tires', 'charging',
+            'wiring', 'cooling', 'software', 'general'
+        )),
+    description TEXT NOT NULL,
+    offer_pkr INTEGER
+        CHECK(offer_pkr IS NULL OR offer_pkr >= 0),
+    location TEXT NOT NULL DEFAULT 'Lahore',
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK(status IN ('open', 'bidding', 'assigned', 'resolved', 'cancelled')),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id)
+        REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(vehicle_id)
+        REFERENCES ev_vehicles(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS emergency_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    vehicle_id INTEGER,
+    emergency_type TEXT NOT NULL DEFAULT 'breakdown'
+        CHECK(emergency_type IN (
+            'breakdown', 'dead_battery', 'flat_tire',
+            'accident', 'charging_fault', 'other'
+        )),
+    notes TEXT,
+    latitude REAL NOT NULL
+        CHECK(latitude BETWEEN -90 AND 90),
+    longitude REAL NOT NULL
+        CHECK(longitude BETWEEN -180 AND 180),
+    accuracy_meters REAL
+        CHECK(accuracy_meters IS NULL OR accuracy_meters >= 0),
+    contact_phone TEXT,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active', 'dispatched', 'resolved', 'cancelled')),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id)
+        REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(vehicle_id)
+        REFERENCES ev_vehicles(id) ON DELETE SET NULL
+);
+
 """)
 
 connection.commit()
 connection.close()
 
-print("SUCCESS: Authentication tables created.")
+print("SUCCESS: Authentication, EV garage, service issue, and emergency tables ready.")
