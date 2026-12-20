@@ -92,8 +92,12 @@ CREATE TABLE IF NOT EXISTS ev_vehicles (
         CHECK(range_km >= 1),
     location TEXT NOT NULL DEFAULT 'Lahore',
     image_key TEXT NOT NULL DEFAULT 'byd-atto-3'
-        CHECK(image_key IN ('byd-atto-3', 'mg-zs-ev', 'deepal-s07', 'byd-seal')),
+        CHECK(image_key IN (
+            'byd-atto-3', 'mg-zs-ev', 'deepal-s07', 'byd-seal',
+            'crown', 'crown-pro', 'eev-s1', 'eev-s2', 'eev-genz'
+        )),
     color_hex TEXT NOT NULL DEFAULT '#ef4444',
+    photo_data TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(user_id)
         REFERENCES users(id) ON DELETE CASCADE

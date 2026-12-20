@@ -1,3 +1,4 @@
+import base64
 from contextlib import closing
 from typing import Literal
 
@@ -9,7 +10,50 @@ from app.core.local_database import get_connection
 
 router = APIRouter(tags=["EV Garage & Service Issues"])
 
-ImageKey = Literal["byd-atto-3", "mg-zs-ev", "deepal-s07", "byd-seal"]
+MAX_VEHICLE_PHOTO_BYTES = 180 * 1024  # ~150 KB target with safe margin
+ALLOWED_PHOTO_PREFIXES = (
+    "data:image/webp;base64,",
+    "data:image/jpeg;base64,",
+)
+
+
+def _validate_photo_data(photo_data: str | None) -> str | None:
+    if photo_data is None:
+        return None
+    cleaned = photo_data.strip()
+    if not cleaned:
+        return None
+    if not cleaned.startswith(ALLOWED_PHOTO_PREFIXES):
+        raise HTTPException(
+            status_code=422,
+            detail="Vehicle photo must be a compressed WebP or JPEG image.",
+        )
+    try:
+        _, b64_payload = cleaned.split(",", 1)
+        raw = base64.b64decode(b64_payload, validate=True)
+    except Exception:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid vehicle photo encoding.",
+        )
+    if len(raw) > MAX_VEHICLE_PHOTO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Vehicle photo is too large. Please keep it under 150 KB.",
+        )
+    return cleaned
+
+ImageKey = Literal[
+    "byd-atto-3",
+    "mg-zs-ev",
+    "deepal-s07",
+    "byd-seal",
+    "crown",
+    "crown-pro",
+    "eev-s1",
+    "eev-s2",
+    "eev-genz",
+]
 IssueCategory = Literal[
     "battery",
     "brakes",
@@ -32,6 +76,23 @@ class VehicleCreate(BaseModel):
     location: str = Field(default="Lahore", min_length=2, max_length=100)
     image_key: ImageKey = "byd-atto-3"
     color_hex: str = Field(default="#00c389", pattern=r"^#[0-9a-fA-F]{6}$")
+    photo_data: str | None = None
+
+
+class VehiclePhotoUpdate(BaseModel):
+    photo_data: str | None = None
+
+
+MIN_SERVICE_BUDGET_PKR: dict[str, int] = {
+    "general": 2500,
+    "brakes": 1500,
+    "battery": 1500,
+    "tires": 1000,
+    "charging": 2500,
+    "wiring": 2000,
+    "cooling": 2000,
+    "software": 1500,
+}
 
 
 class IssueCreate(BaseModel):
@@ -39,7 +100,7 @@ class IssueCreate(BaseModel):
     title: str = Field(min_length=3, max_length=120)
     category: IssueCategory = "general"
     description: str = Field(min_length=5, max_length=1000)
-    offer_pkr: int | None = Field(default=None, ge=0, le=5000000)
+    offer_pkr: int = Field(ge=1000, le=5000000)
     location: str = Field(default="Lahore", min_length=2, max_length=100)
 
 
@@ -59,6 +120,7 @@ def _serialize_vehicle(row) -> dict:
         "location": row["location"],
         "image_key": row["image_key"],
         "color_hex": row["color_hex"],
+        "photo_data": row["photo_data"],
         "health_label": "EXCELLENT" if soh >= 93 else "VERY GOOD" if soh >= 85 else "GOOD",
         "created_at": row["created_at"],
     }
@@ -86,7 +148,7 @@ def list_vehicles(user=Depends(get_current_user)):
         rows = connection.execute(
             """
             SELECT id, model_name, year, plate_number, battery_soh,
-                   range_km, location, image_key, color_hex, created_at
+                   range_km, location, image_key, color_hex, photo_data, created_at
             FROM ev_vehicles
             WHERE user_id = ?
             ORDER BY id ASC
@@ -100,15 +162,16 @@ def list_vehicles(user=Depends(get_current_user)):
 def create_vehicle(payload: VehicleCreate, user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
     plate = payload.plate_number.strip() if payload.plate_number else None
+    photo_data = _validate_photo_data(payload.photo_data)
     with closing(get_connection()) as connection:
         with connection:
             cursor = connection.execute(
                 """
                 INSERT INTO ev_vehicles (
                     user_id, model_name, year, plate_number,
-                    battery_soh, range_km, location, image_key, color_hex
+                    battery_soh, range_km, location, image_key, color_hex, photo_data
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
@@ -120,13 +183,46 @@ def create_vehicle(payload: VehicleCreate, user=Depends(get_current_user)):
                     payload.location.strip(),
                     payload.image_key,
                     payload.color_hex,
+                    photo_data,
                 ),
             )
             vehicle_id = cursor.lastrowid
         row = connection.execute(
             """
             SELECT id, model_name, year, plate_number, battery_soh,
-                   range_km, location, image_key, color_hex, created_at
+                   range_km, location, image_key, color_hex, photo_data, created_at
+            FROM ev_vehicles
+            WHERE id = ? AND user_id = ?
+            """,
+            (vehicle_id, user_id),
+        ).fetchone()
+    return _serialize_vehicle(row)
+
+
+@router.patch("/vehicles/{vehicle_id}/photo")
+def update_vehicle_photo(
+    vehicle_id: int,
+    payload: VehiclePhotoUpdate,
+    user=Depends(get_current_user),
+):
+    user_id = resolve_local_user_id(user)
+    photo_data = _validate_photo_data(payload.photo_data)
+    with closing(get_connection()) as connection:
+        with connection:
+            cursor = connection.execute(
+                """
+                UPDATE ev_vehicles
+                SET photo_data = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (photo_data, vehicle_id, user_id),
+            )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Vehicle not found")
+        row = connection.execute(
+            """
+            SELECT id, model_name, year, plate_number, battery_soh,
+                   range_km, location, image_key, color_hex, photo_data, created_at
             FROM ev_vehicles
             WHERE id = ? AND user_id = ?
             """,
@@ -178,6 +274,15 @@ def list_issues(user=Depends(get_current_user)):
 
 @router.post("/issues", status_code=201)
 def create_issue(payload: IssueCreate, user=Depends(get_current_user)):
+    min_budget = MIN_SERVICE_BUDGET_PKR.get(payload.category, 1000)
+    if payload.offer_pkr < min_budget:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Minimum service budget for {payload.category} "
+                f"is PKR {min_budget:,}."
+            ),
+        )
     user_id = resolve_local_user_id(user)
     with closing(get_connection()) as connection:
         if payload.vehicle_id is not None:
