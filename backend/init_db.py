@@ -151,6 +151,29 @@ CREATE TABLE IF NOT EXISTS emergency_requests (
 
 """)
 
+CREATE_TABLE = """
+CREATE TABLE IF NOT EXISTS mechanic_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    mechanic_id INTEGER NOT NULL,
+    vehicle_name TEXT NOT NULL,
+    problem_description TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN (
+            'pending',
+            'accepted',
+            'declined',
+            'in_progress',
+            'completed'
+        )),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(owner_id) REFERENCES users(id),
+    FOREIGN KEY(mechanic_id) REFERENCES users(id)
+);
+"""
+
+connection.executescript(CREATE_TABLE)
 connection.commit()
 connection.close()
 

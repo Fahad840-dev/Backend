@@ -1,9 +1,15 @@
 from fastapi import FastAPI
+<<<<<<< Updated upstream
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.local_auth import router as auth_router
 from app.api.firebase_auth import router as firebase_auth_router
 from app.api.garage import router as garage_router
 from app.api.emergency import router as emergency_router
+=======
+
+from app.api.local_auth import router as auth_router
+from app.api.mechanic_requests import router as mechanic_router
+>>>>>>> Stashed changes
 
 app = FastAPI(
     title="EV Care API",
@@ -23,9 +29,13 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+<<<<<<< Updated upstream
 app.include_router(firebase_auth_router)
 app.include_router(garage_router)
 app.include_router(emergency_router)
+=======
+app.include_router(mechanic_router)
+>>>>>>> Stashed changes
 
 
 @app.get("/")
