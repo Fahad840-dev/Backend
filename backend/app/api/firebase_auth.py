@@ -18,12 +18,14 @@ security = HTTPBearer(auto_error=False)
 class SyncProfileRequest(BaseModel):
     full_name: str | None = Field(default=None, min_length=2, max_length=100)
     phone: str | None = Field(default=None, max_length=20)
-    role: Literal["ev_owner", "mechanic", "service_center"] | None = None
+    role: Literal["ev_owner", "mechanic", "service_center", "partner"] | None = None
 
 
 def _normalize_role(role: str | None) -> str:
     if role in ("mechanic", "service_center"):
         return "mechanic"
+    if role == "partner":
+        return "partner"
     return "ev_owner"
 
 

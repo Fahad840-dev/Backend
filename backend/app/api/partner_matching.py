@@ -78,6 +78,11 @@ class StatusUpdate(BaseModel):
     status: Literal["in_progress", "completed"]
 
 
+class TrackingUpdate(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 # ==========================================
 # REGISTER GARAGE
 # ==========================================
@@ -467,14 +472,16 @@ def update_partner_location(
     payload: TrackingUpdate,
     user=Depends(get_current_user)
 ):
-    partner_id = require_partner(user)
+    partner_id = resolve_local_user_id(user)
+    check_role(partner_id, "partner")
 
     with closing(get_connection()) as connection:
         request = connection.execute(
             """
-            SELECT customer_user_id, status
+            SELECT si.user_id AS customer_user_id, r.status
             FROM partner_requests r
             JOIN partner_garages g ON g.id = r.garage_id
+            JOIN service_issues si ON si.id = r.issue_id
             WHERE r.id = ? AND g.owner_user_id = ?
             """,
             (request_id, partner_id)
@@ -506,14 +513,6 @@ def update_partner_location(
                     payload.longitude,
                     request_id
                 )
-            )
-
-            create_notification(
-                connection,
-                request["customer_user_id"],
-                request_id,
-                "Partner Location Updated",
-                "Your service partner location has been updated"
             )
 
     return {
