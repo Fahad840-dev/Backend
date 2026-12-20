@@ -174,6 +174,101 @@ CREATE TABLE IF NOT EXISTS mechanic_requests (
 """
 
 connection.executescript(CREATE_TABLE)
+
+# ==========================================
+# PARTNER MATCHING SYSTEM TABLES
+# ==========================================
+
+connection.executescript("""
+
+CREATE TABLE IF NOT EXISTS partner_garages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER NOT NULL UNIQUE,
+    garage_name TEXT NOT NULL,
+    description TEXT,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    location TEXT NOT NULL,
+    latitude REAL,
+    longitude REAL,
+    is_available INTEGER NOT NULL DEFAULT 1
+        CHECK(is_available IN (0, 1)),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY(owner_user_id)
+        REFERENCES users(id) ON DELETE CASCADE
+);
+
+
+CREATE TABLE IF NOT EXISTS partner_garage_services (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    garage_id INTEGER NOT NULL,
+    category TEXT NOT NULL
+        CHECK(category IN (
+            'battery', 'brakes', 'tires', 'charging',
+            'wiring', 'cooling', 'software', 'general'
+        )),
+
+    UNIQUE(garage_id, category),
+
+    FOREIGN KEY(garage_id)
+        REFERENCES partner_garages(id) ON DELETE CASCADE
+);
+
+
+CREATE TABLE IF NOT EXISTS partner_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id INTEGER NOT NULL,
+    garage_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN (
+            'pending',
+            'accepted',
+            'declined',
+            'in_progress',
+            'completed'
+        )),
+    match_score REAL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE(issue_id, garage_id),
+
+    FOREIGN KEY(issue_id)
+        REFERENCES service_issues(id) ON DELETE CASCADE,
+
+    FOREIGN KEY(garage_id)
+        REFERENCES partner_garages(id) ON DELETE CASCADE
+);
+
+
+CREATE INDEX IF NOT EXISTS idx_partner_requests_garage
+ON partner_requests(garage_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_partner_requests_issue
+ON partner_requests(issue_id);
+
+CREATE INDEX IF NOT EXISTS idx_partner_garage_location
+ON partner_garages(location);
+
+""")
+columns = {
+    row["name"]
+    for row in connection.execute(
+        "PRAGMA table_info(partner_requests)"
+    ).fetchall()
+}
+
+if "partner_latitude" not in columns:
+    connection.execute(
+        "ALTER TABLE partner_requests ADD COLUMN partner_latitude REAL"
+    )
+
+if "partner_longitude" not in columns:
+    connection.execute(
+        "ALTER TABLE partner_requests ADD COLUMN partner_longitude REAL"
+    )
 connection.commit()
 connection.close()
 
