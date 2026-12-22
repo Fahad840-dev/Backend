@@ -1,4 +1,3 @@
-from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,8 +6,8 @@ from firebase_admin import auth, exceptions
 from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel, Field
 
+from app.core.database import get_connection
 from app.core.firebase_config import verify_firebase_token
-from app.core.local_database import get_connection
 
 router = APIRouter(prefix="/auth", tags=["Firebase Authentication"])
 
@@ -72,6 +71,81 @@ def get_current_user(credentials=Depends(security)):
         )
 
 
+def _create_or_get_user(
+    connection,
+    firebase_user: dict,
+    full_name: str | None = None,
+    phone: str | None = None,
+    requested_role: str | None = None,
+) -> int:
+    uid = firebase_user["uid"]
+    email = (firebase_user.get("email") or "").strip().lower()
+    email_verified = bool(firebase_user.get("email_verified", False))
+
+    cursor = connection.execute(
+        """
+        INSERT INTO users (email, password_hash, is_verified, is_active)
+        VALUES (%s, NULL, %s, TRUE)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (email, email_verified),
+    )
+    created = cursor.fetchone()
+
+    if created:
+        user_id = int(created["id"])
+        connection.execute(
+            """
+            INSERT INTO profiles (user_id, full_name, phone, role)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            (
+                user_id,
+                full_name or _default_name(firebase_user, None),
+                phone,
+                _normalize_role(requested_role),
+            ),
+        )
+    else:
+        existing = connection.execute(
+            "SELECT id, is_active FROM users WHERE LOWER(email) = %s",
+            (email,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(
+                status_code=409,
+                detail="Unable to create account for this email",
+            )
+        if not existing["is_active"]:
+            raise HTTPException(status_code=403, detail="Account is disabled")
+        user_id = int(existing["id"])
+        connection.execute(
+            """
+            INSERT INTO profiles (user_id, full_name, phone, role)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            (
+                user_id,
+                full_name or _default_name(firebase_user, None),
+                phone,
+                _normalize_role(requested_role),
+            ),
+        )
+
+    connection.execute(
+        """
+        INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
+        VALUES (%s, 'firebase', %s)
+        ON CONFLICT (provider, provider_user_id) DO NOTHING
+        """,
+        (user_id, uid),
+    )
+    return user_id
+
+
 def resolve_local_user_id(firebase_user: dict) -> int:
     uid = firebase_user["uid"]
     email = (firebase_user.get("email") or "").strip().lower()
@@ -83,7 +157,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
             detail="Verified Firebase account must include an email address",
         )
 
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             existing_oauth = connection.execute(
                 """
@@ -91,7 +165,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                 FROM oauth_accounts
                 JOIN users ON oauth_accounts.user_id = users.id
                 WHERE oauth_accounts.provider = 'firebase'
-                  AND oauth_accounts.provider_user_id = ?
+                  AND oauth_accounts.provider_user_id = %s
                 """,
                 (uid,),
             ).fetchone()
@@ -105,7 +179,11 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                 return int(existing_oauth["id"])
 
             existing_user = connection.execute(
-                "SELECT id, is_active FROM users WHERE email = ?",
+                """
+                SELECT id, is_active
+                FROM users
+                WHERE LOWER(email) = %s
+                """,
                 (email,),
             ).fetchone()
 
@@ -126,38 +204,24 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                 user_id = int(existing_user["id"])
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO oauth_accounts
+                    INSERT INTO oauth_accounts
                     (user_id, provider, provider_user_id)
-                    VALUES (?, 'firebase', ?)
+                    VALUES (%s, 'firebase', %s)
+                    ON CONFLICT (provider, provider_user_id) DO NOTHING
                     """,
                     (user_id, uid),
                 )
+                connection.execute(
+                    """
+                    INSERT INTO profiles (user_id, full_name, phone, role)
+                    VALUES (%s, %s, NULL, 'ev_owner')
+                    ON CONFLICT (user_id) DO NOTHING
+                    """,
+                    (user_id, _default_name(firebase_user, None)),
+                )
                 return user_id
 
-            full_name = _default_name(firebase_user, None)
-            cursor = connection.execute(
-                """
-                INSERT INTO users (email, password_hash, is_verified, is_active)
-                VALUES (?, NULL, ?, 1)
-                """,
-                (email, 1 if email_verified else 0),
-            )
-            user_id = int(cursor.lastrowid)
-            connection.execute(
-                """
-                INSERT INTO profiles (user_id, full_name, phone, role)
-                VALUES (?, ?, NULL, 'ev_owner')
-                """,
-                (user_id, full_name),
-            )
-            connection.execute(
-                """
-                INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
-                VALUES (?, 'firebase', ?)
-                """,
-                (user_id, uid),
-            )
-            return user_id
+            return _create_or_get_user(connection, firebase_user)
 
 
 @router.get("/me")
@@ -191,9 +255,9 @@ def sync_profile(
     )
     requested_role = payload.role if payload else None
 
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
-            existing_oauth = connection.execute(
+            existing_profile = connection.execute(
                 """
                 SELECT users.id,
                        users.email,
@@ -205,60 +269,77 @@ def sync_profile(
                 FROM oauth_accounts
                 JOIN users
                     ON oauth_accounts.user_id = users.id
-                JOIN profiles
+                LEFT JOIN profiles
                     ON profiles.user_id = users.id
                 WHERE oauth_accounts.provider = 'firebase'
-                  AND oauth_accounts.provider_user_id = ?
+                  AND oauth_accounts.provider_user_id = %s
                 """,
                 (uid,),
             ).fetchone()
 
-            if existing_oauth:
-                if not existing_oauth["is_active"]:
+            if existing_profile:
+                if not existing_profile["is_active"]:
                     raise HTTPException(
                         status_code=403,
                         detail="Account is disabled"
                     )
 
-                user_id = existing_oauth["id"]
-                next_verified = 1 if (
-                    email_verified or existing_oauth["is_verified"]
-                ) else 0
-                if next_verified != existing_oauth["is_verified"]:
+                user_id = existing_profile["id"]
+                next_verified = bool(
+                    email_verified or existing_profile["is_verified"]
+                )
+                if next_verified != existing_profile["is_verified"]:
                     connection.execute(
-                        "UPDATE users SET is_verified = ? WHERE id = ?",
+                        "UPDATE users SET is_verified = %s WHERE id = %s",
                         (next_verified, user_id),
                     )
 
-                next_name = existing_oauth["full_name"]
+                next_name = existing_profile["full_name"]
                 if requested_name and requested_name.strip():
                     next_name = requested_name.strip()
 
-                next_phone = existing_oauth["phone"]
+                next_phone = existing_profile["phone"]
                 if requested_phone:
                     next_phone = requested_phone
 
-                next_role = existing_oauth["role"]
-                if next_role == "pending" and requested_role:
+                next_role = existing_profile["role"]
+                if requested_role is not None:
                     next_role = _normalize_role(requested_role)
+                elif not next_role or next_role == "pending":
+                    next_role = "ev_owner"
 
-                if (
-                    next_name != existing_oauth["full_name"]
-                    or next_phone != existing_oauth["phone"]
-                    or next_role != existing_oauth["role"]
+                if existing_profile["full_name"] is None:
+                    connection.execute(
+                        """
+                        INSERT INTO profiles (user_id, full_name, phone, role)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        (
+                            user_id,
+                            next_name or _default_name(user, None),
+                            next_phone,
+                            next_role,
+                        ),
+                    )
+                elif (
+                    next_name != existing_profile["full_name"]
+                    or next_phone != existing_profile["phone"]
+                    or next_role != existing_profile["role"]
                 ):
                     connection.execute(
                         """
                         UPDATE profiles
-                        SET full_name = ?, phone = ?, role = ?
-                        WHERE user_id = ?
+                        SET full_name = %s, phone = %s, role = %s
+                        WHERE user_id = %s
                         """,
                         (next_name, next_phone, next_role, user_id),
                     )
 
                 return {
+                    "id": user_id,
                     "full_name": next_name,
-                    "email": existing_oauth["email"],
+                    "email": existing_profile["email"],
                     "phone": next_phone,
                     "role": next_role,
                 }
@@ -275,7 +356,7 @@ def sync_profile(
                 FROM users
                 LEFT JOIN profiles
                     ON profiles.user_id = users.id
-                WHERE users.email = ?
+                WHERE LOWER(users.email) = %s
                 """,
                 (email,),
             ).fetchone()
@@ -299,70 +380,77 @@ def sync_profile(
                 user_id = existing_user["id"]
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO oauth_accounts
+                    INSERT INTO oauth_accounts
                     (user_id, provider, provider_user_id)
-                    VALUES (?, 'firebase', ?)
+                    VALUES (%s, 'firebase', %s)
+                    ON CONFLICT (provider, provider_user_id) DO NOTHING
                     """,
                     (user_id, uid),
                 )
                 connection.execute(
-                    "UPDATE users SET is_verified = 1 WHERE id = ?",
+                    "UPDATE users SET is_verified = TRUE WHERE id = %s",
                     (user_id,),
                 )
 
+                next_name = existing_user["full_name"]
+                if requested_name and requested_name.strip():
+                    next_name = requested_name.strip()
+                elif not next_name:
+                    next_name = _default_name(user, None)
+
+                next_phone = existing_user["phone"]
+                if requested_phone:
+                    next_phone = requested_phone
+
+                next_role = existing_user["role"]
+                if requested_role is not None:
+                    next_role = _normalize_role(requested_role)
+                elif not next_role:
+                    next_role = _normalize_role(None)
+
                 if existing_user["full_name"] is None:
-                    full_name = _default_name(user, requested_name)
-                    role = _normalize_role(requested_role)
                     connection.execute(
                         """
                         INSERT INTO profiles (user_id, full_name, phone, role)
-                        VALUES (?, ?, ?, ?)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (user_id) DO NOTHING
                         """,
-                        (user_id, full_name, requested_phone, role),
+                        (
+                            user_id,
+                            next_name,
+                            next_phone,
+                            next_role,
+                        ),
                     )
-                    return {
-                        "full_name": full_name,
-                        "email": existing_user["email"],
-                        "phone": requested_phone,
-                        "role": role,
-                    }
+                else:
+                    connection.execute(
+                        """
+                        UPDATE profiles
+                        SET full_name = %s, phone = %s, role = %s
+                        WHERE user_id = %s
+                        """,
+                        (next_name, next_phone, next_role, user_id),
+                    )
 
                 return {
-                    "full_name": existing_user["full_name"],
+                    "id": user_id,
+                    "full_name": next_name,
                     "email": existing_user["email"],
-                    "phone": existing_user["phone"],
-                    "role": existing_user["role"],
+                    "phone": next_phone,
+                    "role": next_role,
                 }
 
             full_name = _default_name(user, requested_name)
             role = _normalize_role(requested_role)
-
-            cursor = connection.execute(
-                """
-                INSERT INTO users (email, password_hash, is_verified, is_active)
-                VALUES (?, NULL, ?, 1)
-                """,
-                (email, 1 if email_verified else 0),
+            user_id = _create_or_get_user(
+                connection,
+                user,
+                full_name=full_name,
+                phone=requested_phone,
+                requested_role=role,
             )
-            user_id = cursor.lastrowid
-
-            connection.execute(
-                """
-                INSERT INTO profiles (user_id, full_name, phone, role)
-                VALUES (?, ?, ?, ?)
-                """,
-                (user_id, full_name, requested_phone, role),
-            )
-
-            connection.execute(
-                """
-                INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
-                VALUES (?, 'firebase', ?)
-                """,
-                (user_id, uid),
-            )
-
             return {
+                "id": user_id,
                 "full_name": full_name,
                 "email": email,
                 "phone": requested_phone,

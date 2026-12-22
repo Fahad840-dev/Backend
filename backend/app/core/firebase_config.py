@@ -1,19 +1,21 @@
-import os
 import time
+
 import firebase_admin
 from firebase_admin import auth, exceptions
 from google.auth.exceptions import GoogleAuthError
+
+from app.core.config import get_settings
+
+_settings = get_settings()
 
 try:
     firebase_app = firebase_admin.get_app()
 except ValueError:
     firebase_app = firebase_admin.initialize_app(
-        options={"projectId": "evca-adce8"}
+        options={"projectId": _settings.FIREBASE_PROJECT_ID}
     )
 
-CHECK_REVOKED = (
-    os.getenv("FIREBASE_CHECK_REVOKED", "false").strip().lower() == "true"
-)
+CHECK_REVOKED = _settings.FIREBASE_CHECK_REVOKED
 
 _NON_RETRYABLE_AUTH_ERRORS = (
     auth.InvalidIdTokenError,

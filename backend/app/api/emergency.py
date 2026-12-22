@@ -1,11 +1,10 @@
-from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.api.firebase_auth import get_current_user, resolve_local_user_id
-from app.core.local_database import get_connection
+from app.core.database import get_connection
 
 router = APIRouter(prefix="/emergency", tags=["Emergency Assistance & GPS"])
 
@@ -82,8 +81,8 @@ def _fetch_emergency(connection, request_id: int, user_id: int):
         FROM emergency_requests
         LEFT JOIN ev_vehicles
             ON emergency_requests.vehicle_id = ev_vehicles.id
-        WHERE emergency_requests.id = ?
-          AND emergency_requests.user_id = ?
+        WHERE emergency_requests.id = %s
+          AND emergency_requests.user_id = %s
         """,
         (request_id, user_id),
     ).fetchone()
@@ -92,7 +91,7 @@ def _fetch_emergency(connection, request_id: int, user_id: int):
 @router.get("")
 def list_emergency_requests(user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         rows = connection.execute(
             """
             SELECT emergency_requests.id,
@@ -110,7 +109,7 @@ def list_emergency_requests(user=Depends(get_current_user)):
             FROM emergency_requests
             LEFT JOIN ev_vehicles
                 ON emergency_requests.vehicle_id = ev_vehicles.id
-            WHERE emergency_requests.user_id = ?
+            WHERE emergency_requests.user_id = %s
             ORDER BY emergency_requests.id DESC
             """,
             (user_id,),
@@ -127,10 +126,10 @@ def create_emergency_request(
     notes = payload.notes.strip() if payload.notes else None
     phone = payload.contact_phone.strip() if payload.contact_phone else None
 
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         if payload.vehicle_id is not None:
             owned = connection.execute(
-                "SELECT id FROM ev_vehicles WHERE id = ? AND user_id = ?",
+                "SELECT id FROM ev_vehicles WHERE id = %s AND user_id = %s",
                 (payload.vehicle_id, user_id),
             ).fetchone()
             if not owned:
@@ -146,7 +145,8 @@ def create_emergency_request(
                     user_id, vehicle_id, emergency_type, notes,
                     latitude, longitude, accuracy_meters, contact_phone, status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'active')
+                RETURNING id
                 """,
                 (
                     user_id,
@@ -159,7 +159,7 @@ def create_emergency_request(
                     phone or None,
                 ),
             )
-            request_id = cursor.lastrowid
+            request_id = cursor.fetchone()["id"]
 
         row = _fetch_emergency(connection, request_id, user_id)
     return _serialize_emergency(row)
@@ -172,16 +172,17 @@ def update_emergency_location(
     user=Depends(get_current_user),
 ):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
                 """
                 UPDATE emergency_requests
-                SET latitude = ?,
-                    longitude = ?,
-                    accuracy_meters = ?,
+                SET latitude = %s,
+                    longitude = %s,
+                    accuracy_meters = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND user_id = ? AND status IN ('active', 'dispatched')
+                WHERE id = %s AND user_id = %s
+                  AND status IN ('active', 'dispatched')
                 """,
                 (
                     payload.latitude,
@@ -207,14 +208,14 @@ def update_emergency_status(
     user=Depends(get_current_user),
 ):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
                 """
                 UPDATE emergency_requests
-                SET status = ?,
+                SET status = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND user_id = ?
+                WHERE id = %s AND user_id = %s
                 """,
                 (payload.status, request_id, user_id),
             )
@@ -233,10 +234,10 @@ def delete_emergency_request(
     user=Depends(get_current_user),
 ):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
-                "DELETE FROM emergency_requests WHERE id = ? AND user_id = ?",
+                "DELETE FROM emergency_requests WHERE id = %s AND user_id = %s",
                 (request_id, user_id),
             )
     if cursor.rowcount == 0:

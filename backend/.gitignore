@@ -1,3 +1,14 @@
 *.db
 *.db-wal
 *.db-shm
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+
+.vercel
+.env*

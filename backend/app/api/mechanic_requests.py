@@ -1,12 +1,10 @@
-
-from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.firebase_auth import get_current_user, resolve_local_user_id
-from app.core.local_database import get_connection
+from app.core.database import get_connection
 
 router = APIRouter(
     prefix="/mechanic-requests",
@@ -15,13 +13,13 @@ router = APIRouter(
 
 
 def check_user(user_id: int, required_role: str):
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         user = conn.execute(
             """
             SELECT users.id, profiles.role
             FROM users
             JOIN profiles ON users.id = profiles.user_id
-            WHERE users.id = ? AND users.is_active = 1
+            WHERE users.id = %s AND users.is_active = TRUE
             """,
             (user_id,)
         ).fetchone()
@@ -50,6 +48,23 @@ class StatusRequest(BaseModel):
     status: Literal["in_progress", "completed"]
 
 
+@router.get("/mechanics")
+def list_mechanics(user=Depends(get_current_user)):
+    resolve_local_user_id(user)
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT users.id, profiles.full_name, profiles.phone
+            FROM users
+            JOIN profiles ON users.id = profiles.user_id
+            WHERE profiles.role = 'mechanic'
+              AND users.is_active = TRUE
+            ORDER BY profiles.full_name ASC, users.id ASC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 @router.post("/", status_code=201)
 def create_request(data: CreateRequest, user=Depends(get_current_user)):
     owner_id = resolve_local_user_id(user)
@@ -62,13 +77,14 @@ def create_request(data: CreateRequest, user=Depends(get_current_user)):
     check_user(owner_id, "ev_owner")
     check_user(data.mechanic_id, "mechanic")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         cursor = conn.execute(
             """
             INSERT INTO mechanic_requests
             (owner_id, mechanic_id, vehicle_name,
              problem_description, status)
-            VALUES (?, ?, ?, ?, 'pending')
+            VALUES (%s, %s, %s, %s, 'pending')
+            RETURNING id
             """,
             (
                 owner_id,
@@ -77,11 +93,12 @@ def create_request(data: CreateRequest, user=Depends(get_current_user)):
                 data.problem_description.strip()
             )
         )
+        request_id = cursor.fetchone()["id"]
         conn.commit()
 
         return {
             "message": "Mechanic request created",
-            "request_id": cursor.lastrowid,
+            "request_id": request_id,
             "status": "pending"
         }
 
@@ -97,13 +114,13 @@ def get_mechanic_requests(mechanic_id: int, user=Depends(get_current_user)):
 
     check_user(current_user_id, "mechanic")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         rows = conn.execute(
             """
             SELECT r.*, p.full_name AS owner_name
             FROM mechanic_requests r
             JOIN profiles p ON r.owner_id = p.user_id
-            WHERE r.mechanic_id = ?
+            WHERE r.mechanic_id = %s
             ORDER BY r.created_at DESC
             """,
             (current_user_id,)
@@ -123,13 +140,13 @@ def get_owner_requests(owner_id: int, user=Depends(get_current_user)):
 
     check_user(current_user_id, "ev_owner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         rows = conn.execute(
             """
             SELECT r.*, p.full_name AS mechanic_name
             FROM mechanic_requests r
             JOIN profiles p ON r.mechanic_id = p.user_id
-            WHERE r.owner_id = ?
+            WHERE r.owner_id = %s
             ORDER BY r.created_at DESC
             """,
             (current_user_id,)
@@ -153,13 +170,13 @@ def decide_request(
 
     check_user(mechanic_id, "mechanic")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         cursor = conn.execute(
             """
             UPDATE mechanic_requests
-            SET status = ?,
+            SET status = %s,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND mechanic_id = ?
+            WHERE id = %s AND mechanic_id = %s
               AND status = 'pending'
             """,
             (data.decision, request_id, mechanic_id)
@@ -193,13 +210,13 @@ def update_status(
 
     check_user(mechanic_id, "mechanic")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         cursor = conn.execute(
             """
             UPDATE mechanic_requests
-            SET status = ?,
+            SET status = %s,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND mechanic_id = ?
+            WHERE id = %s AND mechanic_id = %s
               AND status IN ('accepted', 'in_progress')
             """,
             (data.status, request_id, mechanic_id)

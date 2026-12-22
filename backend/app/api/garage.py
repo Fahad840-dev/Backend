@@ -1,12 +1,11 @@
 import base64
-from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.api.firebase_auth import get_current_user, resolve_local_user_id
-from app.core.local_database import get_connection
+from app.core.database import get_connection
 
 router = APIRouter(tags=["EV Garage & Service Issues"])
 
@@ -144,13 +143,13 @@ def _serialize_issue(row) -> dict:
 @router.get("/vehicles")
 def list_vehicles(user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         rows = connection.execute(
             """
             SELECT id, model_name, year, plate_number, battery_soh,
                    range_km, location, image_key, color_hex, photo_data, created_at
             FROM ev_vehicles
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY id ASC
             """,
             (user_id,),
@@ -163,7 +162,7 @@ def create_vehicle(payload: VehicleCreate, user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
     plate = payload.plate_number.strip() if payload.plate_number else None
     photo_data = _validate_photo_data(payload.photo_data)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
                 """
@@ -171,7 +170,8 @@ def create_vehicle(payload: VehicleCreate, user=Depends(get_current_user)):
                     user_id, model_name, year, plate_number,
                     battery_soh, range_km, location, image_key, color_hex, photo_data
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     user_id,
@@ -186,13 +186,13 @@ def create_vehicle(payload: VehicleCreate, user=Depends(get_current_user)):
                     photo_data,
                 ),
             )
-            vehicle_id = cursor.lastrowid
+            vehicle_id = cursor.fetchone()["id"]
         row = connection.execute(
             """
             SELECT id, model_name, year, plate_number, battery_soh,
                    range_km, location, image_key, color_hex, photo_data, created_at
             FROM ev_vehicles
-            WHERE id = ? AND user_id = ?
+            WHERE id = %s AND user_id = %s
             """,
             (vehicle_id, user_id),
         ).fetchone()
@@ -207,13 +207,13 @@ def update_vehicle_photo(
 ):
     user_id = resolve_local_user_id(user)
     photo_data = _validate_photo_data(payload.photo_data)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
                 """
                 UPDATE ev_vehicles
-                SET photo_data = ?
-                WHERE id = ? AND user_id = ?
+                SET photo_data = %s
+                WHERE id = %s AND user_id = %s
                 """,
                 (photo_data, vehicle_id, user_id),
             )
@@ -224,7 +224,7 @@ def update_vehicle_photo(
             SELECT id, model_name, year, plate_number, battery_soh,
                    range_km, location, image_key, color_hex, photo_data, created_at
             FROM ev_vehicles
-            WHERE id = ? AND user_id = ?
+            WHERE id = %s AND user_id = %s
             """,
             (vehicle_id, user_id),
         ).fetchone()
@@ -234,10 +234,10 @@ def update_vehicle_photo(
 @router.delete("/vehicles/{vehicle_id}", status_code=204)
 def delete_vehicle(vehicle_id: int, user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
-                "DELETE FROM ev_vehicles WHERE id = ? AND user_id = ?",
+                "DELETE FROM ev_vehicles WHERE id = %s AND user_id = %s",
                 (vehicle_id, user_id),
             )
     if cursor.rowcount == 0:
@@ -248,7 +248,7 @@ def delete_vehicle(vehicle_id: int, user=Depends(get_current_user)):
 @router.get("/issues")
 def list_issues(user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         rows = connection.execute(
             """
             SELECT service_issues.id,
@@ -264,7 +264,7 @@ def list_issues(user=Depends(get_current_user)):
             FROM service_issues
             LEFT JOIN ev_vehicles
                 ON service_issues.vehicle_id = ev_vehicles.id
-            WHERE service_issues.user_id = ?
+            WHERE service_issues.user_id = %s
             ORDER BY service_issues.id DESC
             """,
             (user_id,),
@@ -284,10 +284,10 @@ def create_issue(payload: IssueCreate, user=Depends(get_current_user)):
             ),
         )
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         if payload.vehicle_id is not None:
             owned = connection.execute(
-                "SELECT id FROM ev_vehicles WHERE id = ? AND user_id = ?",
+                "SELECT id FROM ev_vehicles WHERE id = %s AND user_id = %s",
                 (payload.vehicle_id, user_id),
             ).fetchone()
             if not owned:
@@ -303,7 +303,8 @@ def create_issue(payload: IssueCreate, user=Depends(get_current_user)):
                     user_id, vehicle_id, title, category,
                     description, offer_pkr, location, status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'open')
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'open')
+                RETURNING id
                 """,
                 (
                     user_id,
@@ -315,7 +316,7 @@ def create_issue(payload: IssueCreate, user=Depends(get_current_user)):
                     payload.location.strip(),
                 ),
             )
-            issue_id = cursor.lastrowid
+            issue_id = cursor.fetchone()["id"]
 
         row = connection.execute(
             """
@@ -332,7 +333,7 @@ def create_issue(payload: IssueCreate, user=Depends(get_current_user)):
             FROM service_issues
             LEFT JOIN ev_vehicles
                 ON service_issues.vehicle_id = ev_vehicles.id
-            WHERE service_issues.id = ? AND service_issues.user_id = ?
+            WHERE service_issues.id = %s AND service_issues.user_id = %s
             """,
             (issue_id, user_id),
         ).fetchone()
@@ -346,13 +347,13 @@ def update_issue_status(
     user=Depends(get_current_user),
 ):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
                 """
                 UPDATE service_issues
-                SET status = ?
-                WHERE id = ? AND user_id = ?
+                SET status = %s
+                WHERE id = %s AND user_id = %s
                 """,
                 (payload.status, issue_id, user_id),
             )
@@ -373,7 +374,7 @@ def update_issue_status(
             FROM service_issues
             LEFT JOIN ev_vehicles
                 ON service_issues.vehicle_id = ev_vehicles.id
-            WHERE service_issues.id = ? AND service_issues.user_id = ?
+            WHERE service_issues.id = %s AND service_issues.user_id = %s
             """,
             (issue_id, user_id),
         ).fetchone()
@@ -383,10 +384,10 @@ def update_issue_status(
 @router.delete("/issues/{issue_id}", status_code=204)
 def delete_issue(issue_id: int, user=Depends(get_current_user)):
     user_id = resolve_local_user_id(user)
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         with connection:
             cursor = connection.execute(
-                "DELETE FROM service_issues WHERE id = ? AND user_id = ?",
+                "DELETE FROM service_issues WHERE id = %s AND user_id = %s",
                 (issue_id, user_id),
             )
     if cursor.rowcount == 0:

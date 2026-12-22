@@ -1,5 +1,3 @@
-
-from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,7 +7,7 @@ from app.api.firebase_auth import (
     get_current_user,
     resolve_local_user_id
 )
-from app.core.local_database import get_connection
+from app.core.database import get_connection
 
 
 router = APIRouter(
@@ -29,13 +27,13 @@ Category = Literal[
 # ==========================================
 
 def check_role(user_id: int, required_role: str):
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         user = conn.execute(
             """
             SELECT users.id, users.is_active, profiles.role
             FROM users
             JOIN profiles ON users.id = profiles.user_id
-            WHERE users.id = ?
+            WHERE users.id = %s
             """,
             (user_id,)
         ).fetchone()
@@ -97,11 +95,11 @@ def register_garage(
 
     services = list(dict.fromkeys(payload.services))
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         existing = conn.execute(
             """
             SELECT id FROM partner_garages
-            WHERE owner_user_id = ?
+            WHERE owner_user_id = %s
             """,
             (user_id,)
         ).fetchone()
@@ -119,7 +117,8 @@ def register_garage(
                     owner_user_id, garage_name, description,
                     phone, address, location, latitude, longitude
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     user_id,
@@ -133,13 +132,13 @@ def register_garage(
                 )
             )
 
-            garage_id = cursor.lastrowid
+            garage_id = cursor.fetchone()["id"]
 
-            conn.executemany(
+            conn.cursor().executemany(
                 """
                 INSERT INTO partner_garage_services
                 (garage_id, category)
-                VALUES (?, ?)
+                VALUES (%s, %s)
                 """,
                 [(garage_id, service) for service in services]
             )
@@ -163,16 +162,16 @@ def update_availability(
     user_id = resolve_local_user_id(user)
     check_role(user_id, "partner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
         with conn:
             cursor = conn.execute(
                 """
                 UPDATE partner_garages
-                SET is_available = ?,
+                SET is_available = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE owner_user_id = ?
+                WHERE owner_user_id = %s
                 """,
-                (int(payload.is_available), user_id)
+                (payload.is_available, user_id)
             )
 
     if cursor.rowcount == 0:
@@ -196,13 +195,13 @@ def match_partners(
     user_id = resolve_local_user_id(user)
     check_role(user_id, "ev_owner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
 
         issue = conn.execute(
             """
             SELECT id, user_id, category, location, status
             FROM service_issues
-            WHERE id = ?
+            WHERE id = %s
             """,
             (issue_id,)
         ).fetchone()
@@ -232,11 +231,11 @@ def match_partners(
                 ON p.user_id = g.owner_user_id
             JOIN users u
                 ON u.id = g.owner_user_id
-            WHERE g.is_available = 1
+            WHERE g.is_available = TRUE
               AND p.role = 'partner'
-              AND u.is_active = 1
-              AND s.category = ?
-              AND LOWER(TRIM(g.location)) = LOWER(TRIM(?))
+              AND u.is_active = TRUE
+              AND s.category = %s
+              AND LOWER(TRIM(g.location)) = LOWER(TRIM(%s))
             """,
             (issue["category"], issue["location"])
         ).fetchall()
@@ -254,9 +253,10 @@ def match_partners(
 
                 cursor = conn.execute(
                     """
-                    INSERT OR IGNORE INTO partner_requests
+                    INSERT INTO partner_requests
                     (issue_id, garage_id, match_score)
-                    VALUES (?, ?, ?)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (issue_id, garage_id) DO NOTHING
                     """,
                     (
                         issue_id,
@@ -280,7 +280,7 @@ def match_partners(
                     """
                     UPDATE service_issues
                     SET status = 'bidding'
-                    WHERE id = ?
+                    WHERE id = %s
                     """,
                     (issue_id,)
                 )
@@ -307,13 +307,13 @@ def partner_dashboard(
     user_id = resolve_local_user_id(user)
     check_role(user_id, "partner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
 
         garage = conn.execute(
             """
             SELECT id, garage_name, location, is_available
             FROM partner_garages
-            WHERE owner_user_id = ?
+            WHERE owner_user_id = %s
             """,
             (user_id,)
         ).fetchone()
@@ -344,7 +344,7 @@ def partner_dashboard(
                 ON si.id = pr.issue_id
             JOIN profiles p
                 ON p.user_id = si.user_id
-            WHERE pr.garage_id = ?
+            WHERE pr.garage_id = %s
             ORDER BY pr.created_at DESC
             """,
             (garage["id"],)
@@ -370,12 +370,12 @@ def decide_request(
     user_id = resolve_local_user_id(user)
     check_role(user_id, "partner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
 
         garage = conn.execute(
             """
             SELECT id FROM partner_garages
-            WHERE owner_user_id = ?
+            WHERE owner_user_id = %s
             """,
             (user_id,)
         ).fetchone()
@@ -387,10 +387,10 @@ def decide_request(
             cursor = conn.execute(
                 """
                 UPDATE partner_requests
-                SET status = ?,
+                SET status = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                  AND garage_id = ?
+                WHERE id = %s
+                  AND garage_id = %s
                   AND status = 'pending'
                 """,
                 (
@@ -425,12 +425,12 @@ def update_request_status(
     user_id = resolve_local_user_id(user)
     check_role(user_id, "partner")
 
-    with closing(get_connection()) as conn:
+    with get_connection() as conn:
 
         garage = conn.execute(
             """
             SELECT id FROM partner_garages
-            WHERE owner_user_id = ?
+            WHERE owner_user_id = %s
             """,
             (user_id,)
         ).fetchone()
@@ -442,10 +442,10 @@ def update_request_status(
             cursor = conn.execute(
                 """
                 UPDATE partner_requests
-                SET status = ?,
+                SET status = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                  AND garage_id = ?
+                WHERE id = %s
+                  AND garage_id = %s
                   AND status IN ('accepted', 'in_progress')
                 """,
                 (
@@ -475,14 +475,14 @@ def update_partner_location(
     partner_id = resolve_local_user_id(user)
     check_role(partner_id, "partner")
 
-    with closing(get_connection()) as connection:
+    with get_connection() as connection:
         request = connection.execute(
             """
             SELECT si.user_id AS customer_user_id, r.status
             FROM partner_requests r
             JOIN partner_garages g ON g.id = r.garage_id
             JOIN service_issues si ON si.id = r.issue_id
-            WHERE r.id = ? AND g.owner_user_id = ?
+            WHERE r.id = %s AND g.owner_user_id = %s
             """,
             (request_id, partner_id)
         ).fetchone()
@@ -503,10 +503,10 @@ def update_partner_location(
             connection.execute(
                 """
                 UPDATE partner_requests
-                SET partner_latitude = ?,
-                    partner_longitude = ?,
+                SET partner_latitude = %s,
+                    partner_longitude = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                WHERE id = %s
                 """,
                 (
                     payload.latitude,
