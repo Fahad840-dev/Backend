@@ -1,24 +1,17 @@
 
-import sqlite3
 from contextlib import closing
-from typing import Optional
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.api.firebase_auth import get_current_user, resolve_local_user_id
 from app.core.local_database import get_connection
 
 router = APIRouter(
     prefix="/mechanic-requests",
     tags=["Mechanic Requests"]
 )
-
-VALID_STATUSES = {
-    "accepted",
-    "declined",
-    "in_progress",
-    "completed"
-}
 
 
 def check_user(user_id: int, required_role: str):
@@ -41,26 +34,32 @@ def check_user(user_id: int, required_role: str):
 
 
 class CreateRequest(BaseModel):
-    owner_id: int
+    owner_id: int | None = None
     mechanic_id: int
     vehicle_name: str = Field(min_length=2, max_length=100)
     problem_description: str = Field(min_length=5, max_length=1000)
 
 
 class DecisionRequest(BaseModel):
-    mechanic_id: int
-    decision: str
+    mechanic_id: int | None = None
+    decision: Literal["accepted", "declined"]
 
 
 class StatusRequest(BaseModel):
-    mechanic_id: int
-    status: str
+    mechanic_id: int | None = None
+    status: Literal["in_progress", "completed"]
 
 
 @router.post("/", status_code=201)
-def create_request(data: CreateRequest):
+def create_request(data: CreateRequest, user=Depends(get_current_user)):
+    owner_id = resolve_local_user_id(user)
+    if data.owner_id is not None and data.owner_id != owner_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot create a request on behalf of another owner"
+        )
 
-    check_user(data.owner_id, "ev_owner")
+    check_user(owner_id, "ev_owner")
     check_user(data.mechanic_id, "mechanic")
 
     with closing(get_connection()) as conn:
@@ -72,10 +71,10 @@ def create_request(data: CreateRequest):
             VALUES (?, ?, ?, ?, 'pending')
             """,
             (
-                data.owner_id,
+                owner_id,
                 data.mechanic_id,
-                data.vehicle_name,
-                data.problem_description
+                data.vehicle_name.strip(),
+                data.problem_description.strip()
             )
         )
         conn.commit()
@@ -88,9 +87,15 @@ def create_request(data: CreateRequest):
 
 
 @router.get("/mechanic/{mechanic_id}")
-def get_mechanic_requests(mechanic_id: int):
+def get_mechanic_requests(mechanic_id: int, user=Depends(get_current_user)):
+    current_user_id = resolve_local_user_id(user)
+    if mechanic_id != current_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot view another mechanic's requests"
+        )
 
-    check_user(mechanic_id, "mechanic")
+    check_user(current_user_id, "mechanic")
 
     with closing(get_connection()) as conn:
         rows = conn.execute(
@@ -101,16 +106,22 @@ def get_mechanic_requests(mechanic_id: int):
             WHERE r.mechanic_id = ?
             ORDER BY r.created_at DESC
             """,
-            (mechanic_id,)
+            (current_user_id,)
         ).fetchall()
 
     return [dict(row) for row in rows]
 
 
 @router.get("/owner/{owner_id}")
-def get_owner_requests(owner_id: int):
+def get_owner_requests(owner_id: int, user=Depends(get_current_user)):
+    current_user_id = resolve_local_user_id(user)
+    if owner_id != current_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot view another owner's requests"
+        )
 
-    check_user(owner_id, "ev_owner")
+    check_user(current_user_id, "ev_owner")
 
     with closing(get_connection()) as conn:
         rows = conn.execute(
@@ -121,29 +132,37 @@ def get_owner_requests(owner_id: int):
             WHERE r.owner_id = ?
             ORDER BY r.created_at DESC
             """,
-            (owner_id,)
+            (current_user_id,)
         ).fetchall()
 
     return [dict(row) for row in rows]
 
 
 @router.patch("/{request_id}/decision")
-def decide_request(request_id: int, data: DecisionRequest):
+def decide_request(
+    request_id: int,
+    data: DecisionRequest,
+    user=Depends(get_current_user)
+):
+    mechanic_id = resolve_local_user_id(user)
+    if data.mechanic_id is not None and data.mechanic_id != mechanic_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot act on behalf of another mechanic"
+        )
 
-    if data.decision not in ("accepted", "declined"):
-        raise HTTPException(400, "Invalid decision")
-
-    check_user(data.mechanic_id, "mechanic")
+    check_user(mechanic_id, "mechanic")
 
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
             UPDATE mechanic_requests
-            SET status = ?
+            SET status = ?,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND mechanic_id = ?
               AND status = 'pending'
             """,
-            (data.decision, request_id, data.mechanic_id)
+            (data.decision, request_id, mechanic_id)
         )
         conn.commit()
 
@@ -160,22 +179,30 @@ def decide_request(request_id: int, data: DecisionRequest):
 
 
 @router.patch("/{request_id}/status")
-def update_status(request_id: int, data: StatusRequest):
+def update_status(
+    request_id: int,
+    data: StatusRequest,
+    user=Depends(get_current_user)
+):
+    mechanic_id = resolve_local_user_id(user)
+    if data.mechanic_id is not None and data.mechanic_id != mechanic_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot update status on behalf of another mechanic"
+        )
 
-    if data.status not in ("in_progress", "completed"):
-        raise HTTPException(400, "Invalid service status")
-
-    check_user(data.mechanic_id, "mechanic")
+    check_user(mechanic_id, "mechanic")
 
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
             UPDATE mechanic_requests
-            SET status = ?
+            SET status = ?,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND mechanic_id = ?
               AND status IN ('accepted', 'in_progress')
             """,
-            (data.status, request_id, data.mechanic_id)
+            (data.status, request_id, mechanic_id)
         )
         conn.commit()
 
