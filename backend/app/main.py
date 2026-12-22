@@ -8,6 +8,11 @@ from app.api.garage import router as garage_router
 from app.api.emergency import router as emergency_router
 from app.api.mechanic_requests import router as mechanic_router
 from app.api.partner_matching import router as partner_router
+from app.api.tracking import router as tracking_router
+from app.api.roadside import router as roadside_router
+from app.api.stations import router as stations_router
+from app.api.estimates import router as estimates_router
+from app.api.notifications import router as notifications_router
 from app.core.config import get_settings
 from app.core.database import check_database_connection, close_pool
 from app.core.migrations import run_migrations
@@ -48,6 +53,11 @@ app.include_router(garage_router)
 app.include_router(emergency_router)
 app.include_router(mechanic_router)
 app.include_router(partner_router)
+app.include_router(tracking_router)
+app.include_router(roadside_router)
+app.include_router(stations_router)
+app.include_router(notifications_router)
+app.include_router(estimates_router)
 
 
 @app.get("/")

@@ -4,12 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.firebase_auth import get_current_user, resolve_local_user_id
+from app.api.estimates import get_estimate
 from app.core.database import get_connection
 
-router = APIRouter(
-    prefix="/mechanic-requests",
-    tags=["Mechanic Requests"]
-)
+router = APIRouter(prefix="/mechanic-requests", tags=["Mechanic Requests"])
 
 
 def check_user(user_id: int, required_role: str):
@@ -34,6 +32,9 @@ def check_user(user_id: int, required_role: str):
 class CreateRequest(BaseModel):
     owner_id: int | None = None
     mechanic_id: int
+    vehicle_id: int | None = None
+    category: str = Field(default="general", min_length=1)
+    estimate_id: int | None = None
     vehicle_name: str = Field(min_length=2, max_length=100)
     problem_description: str = Field(min_length=5, max_length=1000)
 
@@ -78,17 +79,36 @@ def create_request(data: CreateRequest, user=Depends(get_current_user)):
     check_user(data.mechanic_id, "mechanic")
 
     with get_connection() as conn:
+        # Estimate gate: only run when estimate_id is provided
+        if data.estimate_id is not None:
+            est = get_estimate(data.estimate_id, user)
+            if est["estimate_id"] != data.estimate_id:
+                raise HTTPException(status_code=404, detail="Estimate not found.")
+            if est["status"] != "approved":
+                raise HTTPException(status_code=400, detail=f"Estimate must be approved before linking. Current status: '{est['status']}'.")
+            # check provider_id matches mechanic
+            cursor = conn.execute(
+                "SELECT provider_id FROM estimates WHERE id = %s", (data.estimate_id,)
+            )
+            row = cursor.fetchone()
+            prov_id = row["provider_id"] if isinstance(row, dict) else row[0]
+            if prov_id != data.mechanic_id:
+                raise HTTPException(status_code=403, detail="Estimate provider_id must match mechanic_id.")
+
         cursor = conn.execute(
             """
             INSERT INTO mechanic_requests
-            (owner_id, mechanic_id, vehicle_name,
+            (owner_id, mechanic_id, vehicle_id, category, estimate_id, vehicle_name,
              problem_description, status)
-            VALUES (%s, %s, %s, %s, 'pending')
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
             RETURNING id
             """,
             (
                 owner_id,
                 data.mechanic_id,
+                data.vehicle_id,
+                data.category,
+                data.estimate_id,
                 data.vehicle_name.strip(),
                 data.problem_description.strip()
             )
@@ -96,11 +116,20 @@ def create_request(data: CreateRequest, user=Depends(get_current_user)):
         request_id = cursor.fetchone()["id"]
         conn.commit()
 
-        return {
-            "message": "Mechanic request created",
-            "request_id": request_id,
-            "status": "pending"
-        }
+        # Link job_id back to estimate if provided
+        if data.estimate_id is not None:
+            conn.execute(
+                "UPDATE estimates SET job_id = %s WHERE id = %s",
+                (request_id, data.estimate_id)
+            )
+            conn.commit()
+
+    return {
+        "message": "Mechanic request created",
+        "request_id": request_id,
+        "status": "pending",
+        "estimate_id": data.estimate_id
+    }
 
 
 @router.get("/mechanic/{mechanic_id}")
@@ -178,16 +207,28 @@ def decide_request(
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s AND mechanic_id = %s
               AND status = 'pending'
+            RETURNING owner_id
             """,
             (data.decision, request_id, mechanic_id)
         )
-        conn.commit()
-
-        if cursor.rowcount == 0:
+        row = cursor.fetchone()
+        if not row:
             raise HTTPException(
                 404,
                 "Request not found or already processed"
             )
+        owner_id = row["owner_id"] if isinstance(row, dict) or hasattr(row, "__getitem__") else row[0]
+
+        if data.decision == "accepted":
+            conn.execute(
+                """
+                INSERT INTO tracking_sessions (job_type, job_id, owner_id, provider_id, status, created_at, updated_at)
+                VALUES ('mechanic', %s, %s, %s, 'assigned', NOW(), NOW())
+                ON CONFLICT (job_type, job_id, provider_id) DO UPDATE SET updated_at = NOW()
+                """,
+                (request_id, owner_id, mechanic_id)
+            )
+        conn.commit()
 
     return {
         "message": f"Request {data.decision}",
@@ -211,6 +252,22 @@ def update_status(
     check_user(mechanic_id, "mechanic")
 
     with get_connection() as conn:
+        # Estimate gate: only require approved estimate when one is linked to this request
+        if data.status == "completed":
+            cursor_est = conn.execute(
+                "SELECT estimate_id FROM mechanic_requests WHERE id = %s", (request_id,)
+            )
+            row_est = cursor_est.fetchone()
+            if row_est and row_est["estimate_id"] is not None:
+                # verify estimate is approved
+                est = get_estimate(row_est["estimate_id"], user)
+                if est["status"] != "approved":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Cannot complete: estimate status is '{est['status']}', must be 'approved'."
+                    )
+            # No estimate linked or estimate_id is None - allow completion for backward compatibility
+        
         cursor = conn.execute(
             """
             UPDATE mechanic_requests

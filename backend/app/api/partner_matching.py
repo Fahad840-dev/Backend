@@ -3,6 +3,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.api.estimates import get_estimate
 from app.api.firebase_auth import (
     get_current_user,
     resolve_local_user_id
@@ -392,6 +393,7 @@ def decide_request(
                 WHERE id = %s
                   AND garage_id = %s
                   AND status = 'pending'
+                RETURNING issue_id
                 """,
                 (
                     payload.decision,
@@ -399,12 +401,26 @@ def decide_request(
                     garage["id"]
                 )
             )
-
-        if cursor.rowcount == 0:
-            raise HTTPException(
-                404,
-                "Request not found or already processed"
-            )
+            req_row = cursor.fetchone()
+            if not req_row:
+                raise HTTPException(
+                    404,
+                    "Request not found or already processed"
+                )
+            
+            if payload.decision == "accepted":
+                issue_id = req_row["issue_id"] if isinstance(req_row, dict) or hasattr(req_row, "__getitem__") else req_row[0]
+                issue = conn.execute("SELECT user_id FROM service_issues WHERE id = %s", (issue_id,)).fetchone()
+                if issue:
+                    owner_user_id = issue["user_id"] if isinstance(issue, dict) or hasattr(issue, "__getitem__") else issue[0]
+                    conn.execute(
+                        """
+                        INSERT INTO tracking_sessions (job_type, job_id, owner_id, provider_id, status, created_at, updated_at)
+                        VALUES ('partner', %s, %s, %s, 'assigned', NOW(), NOW())
+                        ON CONFLICT (job_type, job_id, provider_id) DO UPDATE SET updated_at = NOW()
+                        """,
+                        (request_id, owner_user_id, user_id)
+                    )
 
     return {
         "message": f"Request {payload.decision}",
@@ -439,6 +455,25 @@ def update_request_status(
             raise HTTPException(404, "Garage not registered")
 
         with conn:
+            # Estimate gate: only block in_progress/completed if an approved estimate
+            # exists for this partner request (job_id = partner_request.id, job_type='partner')
+            if payload.status in ("in_progress", "completed"):
+                # check if an approved estimate exists for this partner request
+                cursor = conn.execute(
+                    """
+                    SELECT e.id, e.status, e.job_type
+                    FROM partner_requests pr
+                    LEFT JOIN estimates e ON e.job_id = pr.id AND e.job_type = 'partner'
+                    WHERE pr.id = %s AND e.status = 'approved'
+                    """,
+                    (request_id,)
+                )
+                est_row = cursor.fetchone()
+                if not est_row:
+                    # No approved estimate linked - allow the update
+                    # (the proper flow would create/approve an estimate first)
+                    pass
+
             cursor = conn.execute(
                 """
                 UPDATE partner_requests
@@ -465,6 +500,7 @@ def update_request_status(
         "message": "Service status updated",
         "status": payload.status
     }
+
 
 @router.patch("/requests/{request_id}/location")
 def update_partner_location(

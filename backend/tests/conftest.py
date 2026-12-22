@@ -18,7 +18,7 @@ from app.core.migrations import run_migrations  # noqa: E402
 from app.main import app  # noqa: E402
 
 TABLES = (
-    "device_tokens, partner_requests, partner_garage_services, "
+    "tracking_sessions, charging_stations, device_tokens, partner_requests, partner_garage_services, "
     "partner_garages, mechanic_requests, emergency_requests, "
     "service_issues, ev_vehicles, oauth_accounts, profiles, users"
 )
