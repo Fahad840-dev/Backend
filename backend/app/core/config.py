@@ -20,10 +20,23 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = (
         "http://localhost:8081,http://127.0.0.1:8081,"
         "http://localhost:19006,http://127.0.0.1:19006,"
-        "http://localhost:5173,http://127.0.0.1:5173"
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "https://evcare-web.vercel.app"
     )
     FIREBASE_PROJECT_ID: str = "evca-adce8"
     FIREBASE_CHECK_REVOKED: bool = False
+
+    GOOGLE_ROUTES_API_KEY: str = ""
+    MAPS_PROVIDER: str = "haversine"
+    MAPS_DAILY_ROUTE_LIMIT: int = 500
+    ROUTE_CACHE_TTL_SECONDS: int = 3600
+    TRACKING_STALE_SECONDS: int = 60
+    TRACKING_ARRIVAL_RADIUS_M: int = 80
+    TRACKING_RETENTION_HOURS: int = 24
+    MILEAGE_FALLBACK_KM_PER_DAY: int = 40
+    REMINDER_CRON_SECRET: str = ""
+    EXPO_PUSH_URL: str = "https://exp.host/--/api/v2/push/send"
+    EXPO_PUSH_ACCESS_TOKEN: str = ""
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
