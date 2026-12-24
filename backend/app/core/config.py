@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     EXPO_PUSH_URL: str = "https://exp.host/--/api/v2/push/send"
     EXPO_PUSH_ACCESS_TOKEN: str = ""
 
+    EAS_GRAPHQL_URL: str = "https://api.expo.dev/graphql"
+    EAS_PROJECT_ID: str = "cae96096-7749-4e02-bffd-62b5c7eb6e00"
+    EAS_BUILD_PROFILE: str = "production"
+    EAS_ACCESS_TOKEN: str = ""
+    GITHUB_REPO: str = "Fahad840-dev/Frontend"
+    GITHUB_ANDROID_RELEASE_PREFIX: str = "android-build-"
+    GITHUB_ANDROID_ASSET_NAME: str = "ev-care-owner.apk"
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         env_file_encoding="utf-8",

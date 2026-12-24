@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.app_release import router as app_release_router
 from app.api.auth import router as auth_router
 from app.api.garage import router as garage_router
 from app.api.emergency import router as emergency_router
@@ -48,6 +49,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
+app.include_router(app_release_router)
 app.include_router(auth_router)
 app.include_router(garage_router)
 app.include_router(emergency_router)

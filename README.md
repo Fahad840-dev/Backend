@@ -48,6 +48,13 @@ Copy-Item .env.example .env
 | `NEON_AUTH_TRUSTED_ORIGIN` | `https://evcare-web.vercel.app` | Public web origin sent as `Origin` to Neon Auth (must be a trusted origin on the branch) and used for password-reset redirects |
 | `APP_SESSION_TTL_DAYS` | `30` | Lifetime of native app-session tokens (`evc_app_...`) |
 | `NATIVE_HANDOFF_TTL_SECONDS` | `120` | Lifetime of single-use Google-to-app handoff codes (`evc_ho_...`) |
+| `EAS_ACCESS_TOKEN` | blank | Expo personal access token used by `GET /app/android/latest` to query EAS build status (read `EAS_ACCESS_TOKEN` from Vercel/secret store) |
+| `EAS_PROJECT_ID` | `cae96096-7749-4e02-bffd-62b5c7eb6e00` | EAS project ID for the EV Care app |
+| `EAS_BUILD_PROFILE` | `production` | EAS build profile filtered for Android releases |
+| `EAS_GRAPHQL_URL` | `https://api.expo.dev/graphql` | Expo GraphQL endpoint |
+| `GITHUB_REPO` | `Fahad840-dev/Frontend` | Repository where the release workflow publishes APK assets |
+| `GITHUB_ANDROID_RELEASE_PREFIX` | `android-build-` | GitHub Release tag prefix (`android-build-<versionCode>`) |
+| `GITHUB_ANDROID_ASSET_NAME` | `ev-care-owner.apk` | APK asset name in the GitHub Release |
 
 Never commit `.env` or service-account JSON files.
 
@@ -78,13 +85,16 @@ Never commit `.env` or service-account JSON files.
 4. Start the API:
 
    ```powershell
-   uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+   uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
    ```
+
+   Bind to `0.0.0.0` (not `127.0.0.1`) so a physical phone on the same Wi-Fi can reach the API through the Development Client at `http://<PC-LAN-IP>:8000`.
 
 5. Verify:
 
    - Health: http://127.0.0.1:8000/health -> `{"status":"healthy"}`
    - Swagger docs: http://127.0.0.1:8000/docs
+   - Android release status: http://127.0.0.1:8000/app/android/latest
 
 ## Run with Docker (Backend + PostgreSQL)
 
@@ -138,9 +148,21 @@ All business routes require `Authorization: Bearer <token>`, where `<token>` is 
 | Emergency | `GET/POST /emergency`, `PATCH /emergency/{id}/location`, `PATCH /emergency/{id}/status`, `DELETE /emergency/{id}` |
 | Mechanic requests | `GET /mechanic-requests/mechanics`, `POST /mechanic-requests/`, `GET /mechanic-requests/mechanic/{id}`, `GET /mechanic-requests/owner/{id}`, `PATCH /mechanic-requests/{id}/decision`, `PATCH /mechanic-requests/{id}/status` |
 | Partner matching | `POST /partner-matching/garage`, `PATCH /partner-matching/garage/availability`, `POST /partner-matching/issues/{id}/match`, `GET /partner-matching/dashboard`, `PATCH /partner-matching/requests/{id}/decision`, `PATCH /partner-matching/requests/{id}/status`, `PATCH /partner-matching/requests/{id}/location` |
+| Android release | `GET /app/android/latest` (public; latest EAS production build status, APK download URL, and updater state) |
 | Service | `GET /`, `GET /health` |
 
 Roles are stored in `profiles.role`. Ownership checks prevent one user from reading/modifying another user's vehicles, issues, emergency requests, or mechanic/partner requests.
+
+## Android Release Status & Download Page
+
+`GET /app/android/latest` in `app/api/app_release.py` is public and never requires auth. It calls `app/services/eas_releases.py`, which queries the Expo GraphQL API (`EAS_ACCESS_TOKEN`) for recent builds of the `production` profile on project `cae96096-7749-4e02-bffd-62b5c7eb6e00`.
+
+- Response `state` is `ready` (a finished release exists), `building` (latest build is queued/in progress), `no_release`, or `unavailable` (Expo cannot be reached or `EAS_ACCESS_TOKEN` is missing).
+- `release` is the newest successfully finished build with an APK URL; `latest_build` is the most recent build of any status; `update_in_progress` is true while a new build is active.
+- If the Frontend workflow has published a GitHub Release asset at `https://github.com/<GITHUB_REPO>/releases/download/android-build-<versionCode>/ev-care-owner.apk`, the service uses that durable link (verified with a HEAD request) and reports `download_source: "github"`; otherwise it falls back to Expo's artifact URL (`download_source: "expo"`, expires after roughly 14 days).
+- Results are cached for 20 seconds (5 seconds when Expo is unavailable), so the public `/download` page can poll every 20 seconds without hammering Expo.
+
+The Frontend workflow `.github/workflows/android-release.yml` builds a new production APK and publishes the GitHub Release on every push to `main`. The backend itself does not build APKs.
 
 Legacy unauthenticated `/auth/register` and `/auth/login` endpoints were removed; Neon Auth is the only authentication system.
 
@@ -170,9 +192,11 @@ Deploy from `backend/`:
 ```powershell
 cd backend
 vercel link --yes --project evcare-api
-vercel env set "DATABASE_URL=<neon-pooled-evcare-db-url>" "CORS_ORIGINS=https://evcare-web.vercel.app" "NEON_AUTH_BASE_URL=https://ep-lingering-surf-bi4ycovi.neonauth.c-5.ap-southeast-1.aws.neon.tech/neondb/auth" "NEON_AUTH_TRUSTED_ORIGIN=https://evcare-web.vercel.app" "APP_ENV=production" --environment production --force
+vercel env set "DATABASE_URL=<neon-pooled-evcare-db-url>" "CORS_ORIGINS=https://evcare-web.vercel.app" "NEON_AUTH_BASE_URL=https://ep-lingering-surf-bi4ycovi.neonauth.c-5.ap-southeast-1.aws.neon.tech/neondb/auth" "NEON_AUTH_TRUSTED_ORIGIN=https://evcare-web.vercel.app" "APP_ENV=production" "EAS_ACCESS_TOKEN=<expo-personal-access-token>" --environment production --force
 vercel --prod --yes
 ```
+
+`EAS_ACCESS_TOKEN` is a secret in Vercel Production (`evcare-api`); create it from https://expo.dev/settings/access-tokens with read access to EAS builds. The same Expo token is stored as the `EXPO_TOKEN` GitHub Actions secret in `Fahad840-dev/Frontend` for the release workflow. Use `vercel env add EAS_ACCESS_TOKEN production --force` (piping the token on stdin) so it is stored as a secret rather than a plain variable.
 
 Notes:
 
