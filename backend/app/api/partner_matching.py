@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.estimates import get_estimate
-from app.api.firebase_auth import (
+from app.api.auth import (
     get_current_user,
     resolve_local_user_id
 )

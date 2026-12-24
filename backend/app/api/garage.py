@@ -4,7 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from app.api.firebase_auth import get_current_user, resolve_local_user_id
+from app.api.auth import get_current_user, resolve_local_user_id
 from app.core.database import get_connection
 
 router = APIRouter(tags=["EV Garage & Service Issues"])

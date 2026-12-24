@@ -2,17 +2,39 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPBearer
-from firebase_admin import auth, exceptions
-from google.auth.exceptions import GoogleAuthError
 from pydantic import BaseModel, Field
 
 from app.core.database import get_connection
-from app.core.firebase_config import verify_firebase_token
+from app.core.neon_auth import (
+    NeonAuthApiError,
+    NeonAuthUpstreamError,
+    create_app_session,
+    create_handoff_code,
+    exchange_handoff_code,
+    is_app_token,
+    password_authenticate,
+    request_password_reset,
+    reset_password,
+    resolve_app_session,
+    revoke_app_session,
+    verify_neon_jwt,
+)
 from app.core.roles import resolve_assigned_role
 
-router = APIRouter(prefix="/auth", tags=["Firebase Authentication"])
+router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 security = HTTPBearer(auto_error=False)
+
+INVALID_CREDENTIAL_CODES = {
+    "INVALID_EMAIL_OR_PASSWORD",
+    "INVALID_PASSWORD",
+    "USER_NOT_FOUND",
+    "CREDENTIAL_ACCOUNT_NOT_FOUND",
+}
+CONFLICT_CODES = {
+    "USER_ALREADY_EXISTS",
+    "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+}
 
 
 class SyncProfileRequest(BaseModel):
@@ -23,13 +45,49 @@ class SyncProfileRequest(BaseModel):
     preferred_language: Literal["en", "ur"] | None = None
 
 
-def _default_name(firebase_user: dict, requested_name: str | None) -> str:
+class NativePasswordRequest(BaseModel):
+    mode: Literal["sign-in", "sign-up"]
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+    name: str | None = Field(default=None, max_length=100)
+
+
+class NativeForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class NativeHandoffResetRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=256)
+
+
+class PasswordResetRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+def _call_neon(action):
+    try:
+        return action()
+    except NeonAuthApiError as error:
+        if error.code in INVALID_CREDENTIAL_CODES:
+            raise HTTPException(status_code=401, detail=error.message) from error
+        if error.code in CONFLICT_CODES:
+            raise HTTPException(status_code=409, detail=error.message) from error
+        raise HTTPException(status_code=400, detail=error.message) from error
+    except NeonAuthUpstreamError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service unavailable",
+        ) from error
+
+
+def _default_name(neon_user: dict, requested_name: str | None) -> str:
     if requested_name and requested_name.strip():
         return requested_name.strip()
-    token_name = firebase_user.get("name")
+    token_name = neon_user.get("name")
     if isinstance(token_name, str) and token_name.strip():
         return token_name.strip()
-    email = firebase_user.get("email") or ""
+    email = neon_user.get("email") or ""
     if "@" in email:
         return email.split("@", 1)[0]
     return "EVCare User"
@@ -43,40 +101,31 @@ def get_current_user(credentials=Depends(security)):
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    try:
-        return verify_firebase_token(credentials.credentials)
+    token = credentials.credentials
+    if is_app_token(token):
+        user = resolve_app_session(token)
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired authentication token",
+                headers={"WWW-Authenticate": "Bearer"}
+            )
+        return user
 
-    except (
-        auth.InvalidIdTokenError,
-        auth.ExpiredIdTokenError,
-        auth.RevokedIdTokenError,
-        auth.UserDisabledError,
-        auth.UserNotFoundError
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired authentication token",
-            headers={"WWW-Authenticate": "Bearer"}
-        )
-
-    except (exceptions.FirebaseError, GoogleAuthError):
-        raise HTTPException(
-            status_code=503,
-            detail="Authentication service unavailable"
-        )
+    return verify_neon_jwt(token)
 
 
 def _create_or_get_user(
     connection,
-    firebase_user: dict,
+    neon_user: dict,
     full_name: str | None = None,
     phone: str | None = None,
     role: str = "pending",
     preferred_language: str = "en",
 ) -> int:
-    uid = firebase_user["uid"]
-    email = (firebase_user.get("email") or "").strip().lower()
-    email_verified = bool(firebase_user.get("email_verified", False))
+    uid = neon_user["uid"]
+    email = (neon_user.get("email") or "").strip().lower()
+    email_verified = bool(neon_user.get("email_verified", False))
 
     cursor = connection.execute(
         """
@@ -100,7 +149,7 @@ def _create_or_get_user(
             """,
             (
                 user_id,
-                full_name or _default_name(firebase_user, None),
+                full_name or _default_name(neon_user, None),
                 phone,
                 role,
                 preferred_language,
@@ -128,7 +177,7 @@ def _create_or_get_user(
             """,
             (
                 user_id,
-                full_name or _default_name(firebase_user, None),
+                full_name or _default_name(neon_user, None),
                 phone,
                 role,
                 preferred_language,
@@ -138,7 +187,7 @@ def _create_or_get_user(
     connection.execute(
         """
         INSERT INTO oauth_accounts (user_id, provider, provider_user_id)
-        VALUES (%s, 'firebase', %s)
+        VALUES (%s, 'neon_auth', %s)
         ON CONFLICT (provider, provider_user_id) DO NOTHING
         """,
         (user_id, uid),
@@ -146,15 +195,15 @@ def _create_or_get_user(
     return user_id
 
 
-def resolve_local_user_id(firebase_user: dict) -> int:
-    uid = firebase_user["uid"]
-    email = (firebase_user.get("email") or "").strip().lower()
-    email_verified = bool(firebase_user.get("email_verified", False))
+def resolve_local_user_id(neon_user: dict) -> int:
+    uid = neon_user["uid"]
+    email = (neon_user.get("email") or "").strip().lower()
+    email_verified = bool(neon_user.get("email_verified", False))
 
     if not email:
         raise HTTPException(
             status_code=400,
-            detail="Verified Firebase account must include an email address",
+            detail="Signed-in account must include an email address",
         )
 
     with get_connection() as connection:
@@ -164,7 +213,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                 SELECT users.id, users.is_active
                 FROM oauth_accounts
                 JOIN users ON oauth_accounts.user_id = users.id
-                WHERE oauth_accounts.provider = 'firebase'
+                WHERE oauth_accounts.provider = 'neon_auth'
                   AND oauth_accounts.provider_user_id = %s
                 """,
                 (uid,),
@@ -180,7 +229,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
 
             existing_user = connection.execute(
                 """
-                SELECT id, is_active
+                SELECT id, is_active, is_verified
                 FROM users
                 WHERE LOWER(email) = %s
                 """,
@@ -193,7 +242,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                         status_code=403,
                         detail="Account is disabled",
                     )
-                if not email_verified:
+                if not email_verified and not existing_user["is_verified"]:
                     raise HTTPException(
                         status_code=409,
                         detail=(
@@ -206,7 +255,7 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                     """
                     INSERT INTO oauth_accounts
                     (user_id, provider, provider_user_id)
-                    VALUES (%s, 'firebase', %s)
+                    VALUES (%s, 'neon_auth', %s)
                     ON CONFLICT (provider, provider_user_id) DO NOTHING
                     """,
                     (user_id, uid),
@@ -217,11 +266,11 @@ def resolve_local_user_id(firebase_user: dict) -> int:
                     VALUES (%s, %s, NULL, 'pending')
                     ON CONFLICT (user_id) DO NOTHING
                     """,
-                    (user_id, _default_name(firebase_user, None)),
+                    (user_id, _default_name(neon_user, None)),
                 )
                 return user_id
 
-            return _create_or_get_user(connection, firebase_user)
+            return _create_or_get_user(connection, neon_user)
 
 
 @router.get("/me")
@@ -229,9 +278,77 @@ def current_user(user=Depends(get_current_user)):
     return {
         "uid": user["uid"],
         "email": user.get("email"),
+        "name": user.get("name"),
         "email_verified": user.get("email_verified", False),
-        "authenticated": True
+        "authenticated": True,
     }
+
+
+@router.post("/native/password")
+def native_password_auth(payload: NativePasswordRequest):
+    email = payload.email.strip().lower()
+    user = _call_neon(
+        lambda: password_authenticate(
+            payload.mode,
+            email,
+            payload.password,
+            payload.name,
+        )
+    )
+    return create_app_session(user)
+
+
+@router.post("/native/refresh")
+def native_refresh_session(credentials=Depends(security)):
+    if not credentials or not is_app_token(credentials.credentials):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user = resolve_app_session(credentials.credentials)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    revoke_app_session(credentials.credentials)
+    return create_app_session(user)
+
+
+@router.post("/native/sign-out")
+def native_sign_out(credentials=Depends(security)):
+    if credentials and is_app_token(credentials.credentials):
+        revoke_app_session(credentials.credentials)
+    return {"status": True}
+
+
+@router.post("/native/handoff")
+def create_native_handoff_code(user=Depends(get_current_user)):
+    return create_handoff_code(user)
+
+
+@router.post("/native/handoff/exchange")
+def exchange_native_handoff_code(payload: NativeHandoffResetRequest):
+    user = exchange_handoff_code(payload.code.strip())
+    return create_app_session(user)
+
+
+@router.post("/password/forgot")
+@router.post("/native/forgot-password", include_in_schema=False)
+def forgot_password(payload: NativeForgotPasswordRequest):
+    _call_neon(lambda: request_password_reset(payload.email.strip().lower()))
+    return {
+        "status": True,
+        "message": "If an account exists for that email, a reset link is on its way.",
+    }
+
+
+@router.post("/password/reset")
+def reset_password_with_token(payload: PasswordResetRequest):
+    _call_neon(lambda: reset_password(payload.token, payload.new_password))
+    return {"status": True}
 
 
 @router.post("/sync")
@@ -246,7 +363,7 @@ def sync_profile(
     if not email:
         raise HTTPException(
             status_code=400,
-            detail="Verified Firebase account must include an email address"
+            detail="Signed-in account must include an email address"
         )
 
     requested_name = payload.full_name if payload else None
@@ -276,7 +393,7 @@ def sync_profile(
                     ON oauth_accounts.user_id = users.id
                 LEFT JOIN profiles
                     ON profiles.user_id = users.id
-                WHERE oauth_accounts.provider = 'firebase'
+                WHERE oauth_accounts.provider = 'neon_auth'
                   AND oauth_accounts.provider_user_id = %s
                 """,
                 (uid,),
@@ -396,7 +513,10 @@ def sync_profile(
                         detail="Account is disabled"
                     )
 
-                if not email_verified:
+                next_verified = bool(
+                    email_verified or existing_user["is_verified"]
+                )
+                if not next_verified:
                     raise HTTPException(
                         status_code=409,
                         detail=(
@@ -410,15 +530,16 @@ def sync_profile(
                     """
                     INSERT INTO oauth_accounts
                     (user_id, provider, provider_user_id)
-                    VALUES (%s, 'firebase', %s)
+                    VALUES (%s, 'neon_auth', %s)
                     ON CONFLICT (provider, provider_user_id) DO NOTHING
                     """,
                     (user_id, uid),
                 )
-                connection.execute(
-                    "UPDATE users SET is_verified = TRUE WHERE id = %s",
-                    (user_id,),
-                )
+                if next_verified != existing_user["is_verified"]:
+                    connection.execute(
+                        "UPDATE users SET is_verified = %s WHERE id = %s",
+                        (next_verified, user_id),
+                    )
 
                 next_name = existing_user["full_name"]
                 if requested_name and requested_name.strip():

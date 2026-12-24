@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from app.core.database import get_connection
-from app.api.firebase_auth import get_current_user, resolve_local_user_id
+from app.api.auth import get_current_user, resolve_local_user_id
 from app.core.roles import require_role
 
 router = APIRouter(prefix="/stations", tags=["stations"])

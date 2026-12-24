@@ -2,7 +2,7 @@
 
 FastAPI + PostgreSQL API for the EV Care mobile/web app.
 
-- Authentication: Firebase ID tokens (Bearer)
+- Authentication: Neon Auth (Managed Better Auth) — Neon-signed EdDSA JWTs for the web portal and opaque `evc_app_` app-session tokens for the Android app (Bearer)
 - Database: PostgreSQL via `psycopg 3` connection pool
 - Migrations: versioned SQL files in `backend/migrations/`, applied automatically on startup and by `init_db.py`
 
@@ -10,7 +10,7 @@ FastAPI + PostgreSQL API for the EV Care mobile/web app.
 
 - Python 3.12+ (3.11+ should work)
 - PostgreSQL 15+ **or** Docker Desktop
-- A Firebase project with Email/Password sign-in enabled (default project: `evca-adce8`)
+- A Neon project with Neon Auth enabled (email/password and Google providers configured in Neon Console)
 
 ## Repository Layout
 
@@ -43,8 +43,11 @@ Copy-Item .env.example .env
 | `DATABASE_URL` | `postgresql://evcare:evcare@localhost:5432/evcare` | PostgreSQL connection string (Neon/Supabase/RDS URLs work too; use `sslmode=require` when required by the host) |
 | `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` | `1` / `10` | Connection pool sizing |
 | `CORS_ORIGINS` | localhost Expo/web origins | Comma-separated or JSON list of allowed browser origins. Add your deployed web URL in production. |
-| `FIREBASE_PROJECT_ID` | `evca-adce8` | Firebase project whose ID tokens are accepted |
-| `FIREBASE_CHECK_REVOKED` | `false` | Set `true` to check revoked tokens via Firebase Admin API (requires Google credentials) |
+| `NEON_AUTH_BASE_URL` | production branch auth URL | Neon Auth base URL for the branch/database, ending in `/auth` |
+| `NEON_AUTH_JWKS_URL` | `<NEON_AUTH_BASE_URL>/.well-known/jwks.json` | Optional JWKS override for token verification |
+| `NEON_AUTH_TRUSTED_ORIGIN` | `https://evcare-web.vercel.app` | Public web origin sent as `Origin` to Neon Auth (must be a trusted origin on the branch) and used for password-reset redirects |
+| `APP_SESSION_TTL_DAYS` | `30` | Lifetime of native app-session tokens (`evc_app_...`) |
+| `NATIVE_HANDOFF_TTL_SECONDS` | `120` | Lifetime of single-use Google-to-app handoff codes (`evc_ho_...`) |
 
 Never commit `.env` or service-account JSON files.
 
@@ -106,7 +109,7 @@ To wipe the local database volume as well: `docker compose down -v`.
 
 ## Tests
 
-Tests use dependency overrides for Firebase auth and run against a **disposable** PostgreSQL database. Create it once:
+Tests use dependency overrides for auth and run against a **disposable** PostgreSQL database. Create it once:
 
 ```powershell
 docker compose up -d postgres
@@ -125,11 +128,11 @@ Override the test database with `TEST_DATABASE_URL` if needed. Tests truncate al
 
 ## API Overview
 
-All business routes require `Authorization: Bearer <firebase-id-token>`.
+All business routes require `Authorization: Bearer <token>`, where `<token>` is either a Neon Auth JWT (web staff portal) or an app-session token issued by `POST /auth/native/password` / `POST /auth/native/handoff/exchange` (Android owner app).
 
 | Area | Routes |
 | --- | --- |
-| Auth | `GET /auth/me`, `POST /auth/sync` (body: `full_name`, `phone`, `role` = `ev_owner` \| `mechanic` \| `service_center` \| `partner`) |
+| Auth | `GET /auth/me`, `POST /auth/sync` (body: `full_name`, `phone`, `role` = `ev_owner` \| `mechanic` \| `service_center` \| `partner`); native session: `POST /auth/native/password`, `POST /auth/native/refresh`, `POST /auth/native/sign-out`; Google-to-app bridge: `POST /auth/native/handoff`, `POST /auth/native/handoff/exchange`; passwords: `POST /auth/password/forgot`, `POST /auth/password/reset` |
 | Garage | `GET/POST /vehicles`, `PATCH /vehicles/{id}/photo`, `DELETE /vehicles/{id}` |
 | Issues | `GET/POST /issues`, `PATCH /issues/{id}/status`, `DELETE /issues/{id}` |
 | Emergency | `GET/POST /emergency`, `PATCH /emergency/{id}/location`, `PATCH /emergency/{id}/status`, `DELETE /emergency/{id}` |
@@ -139,15 +142,17 @@ All business routes require `Authorization: Bearer <firebase-id-token>`.
 
 Roles are stored in `profiles.role`. Ownership checks prevent one user from reading/modifying another user's vehicles, issues, emergency requests, or mechanic/partner requests.
 
-Legacy unauthenticated `/auth/register` and `/auth/login` endpoints were removed; Firebase is the only authentication system.
+Legacy unauthenticated `/auth/register` and `/auth/login` endpoints were removed; Neon Auth is the only authentication system.
 
-## Firebase Setup Notes
+## Neon Auth Notes
 
-- The API verifies Firebase ID tokens locally with Google's public keys using `FIREBASE_PROJECT_ID`; no service-account file is needed when `FIREBASE_CHECK_REVOKED=false`.
-- If you enable `FIREBASE_CHECK_REVOKED=true`, provide Google Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`).
-- Enable the **Email/Password** provider in Firebase Console -> Authentication -> Sign-in method.
-- Add your deployed web domain to Firebase Console -> Authentication -> Settings -> Authorized domains so browser sign-in works.
-- The app can send a verification email on signup; linking a pre-existing account with the same email requires a verified Firebase email, otherwise the API returns `409` asking the user to verify first.
+- The API verifies Neon Auth JWTs locally with the branch JWKS (`NEON_AUTH_BASE_URL`, EdDSA, issuer/audience = auth host origin, 60s clock-skew leeway); no Neon API key is needed at runtime.
+- Email/password sign-in and sign-up for the Android app are proxied through the backend to Neon Auth's REST API (`/sign-in/email`, `/sign-up/email`, `GET /token`); the backend then issues a long-lived opaque app-session token. The Neon session cookie is never returned to the app.
+- Google sign-in in the Android app opens `<web-origin>/auth/native` in a browser session; the web page signs in with Neon Auth and asks the backend for a single-use `evc_ho_...` code, then returns to the app via `evcare://auth/native?code=...`, which the app exchanges for an app-session token.
+- Neon Auth lives in the `neondb` database on the production branch; the current backend's own tables live in a separate `evcare` database on the same branch (see Deployment).
+- Password reset emails are sent by Neon Auth. The reset link redirects to `<NEON_AUTH_TRUSTED_ORIGIN>/reset-password?token=...`; `NEON_AUTH_TRUSTED_ORIGIN` must be a trusted origin configured on the branch.
+- Linking an existing local account by email is allowed when the Neon Auth email is verified or the existing account is already verified; otherwise the API returns `409` asking the user to verify first.
+- For production Google sign-in and email deliverability, configure your own Google OAuth client and SMTP provider in Neon Console (the shared Neon Google credentials and shared SMTP sender are for development/testing).
 
 ## Deployment (Vercel + Neon)
 
@@ -155,15 +160,17 @@ The backend runs as a Vercel FastAPI function with a Neon PostgreSQL database.
 
 - Live API: https://evcare-api.vercel.app (`/health`, `/docs`)
 - Web app: https://evcare-web.vercel.app
-- Database: Neon PostgreSQL (pooled connection; migrations run automatically)
-- Firebase authorized domain and backend CORS origin: `https://evcare-web.vercel.app`
+- Database: Neon PostgreSQL, project `EV Care` (`jolly-water-90578985`), branch `production`:
+  - `evcare` database: backend application tables (pooled connection; migrations run automatically)
+  - `neondb` database: Neon Auth (`neon_auth` schema) — leave its legacy `public` tables untouched
+- Auth host origin and backend CORS origin: `https://evcare-web.vercel.app`
 
 Deploy from `backend/`:
 
 ```powershell
 cd backend
 vercel link --yes --project evcare-api
-vercel env set "DATABASE_URL=<neon-pooled-url>" "CORS_ORIGINS=https://evcare-web.vercel.app" "FIREBASE_PROJECT_ID=evca-adce8" "APP_ENV=production" --environment production --force
+vercel env set "DATABASE_URL=<neon-pooled-evcare-db-url>" "CORS_ORIGINS=https://evcare-web.vercel.app" "NEON_AUTH_BASE_URL=https://ep-lingering-surf-bi4ycovi.neonauth.c-5.ap-southeast-1.aws.neon.tech/neondb/auth" "NEON_AUTH_TRUSTED_ORIGIN=https://evcare-web.vercel.app" "APP_ENV=production" --environment production --force
 vercel --prod --yes
 ```
 
@@ -177,8 +184,8 @@ Notes:
 
 ## Troubleshooting
 
-- **`503 Authentication service unavailable`**: token verification could not reach Google's public keys; check network/DNS and retry.
-- **`401 Invalid or expired authentication token`**: send a fresh Firebase ID token from the client.
+- **`503 Authentication service unavailable`**: token verification could not fetch the Neon Auth JWKS or reach Neon Auth; check `NEON_AUTH_BASE_URL` and network/DNS, then retry.
+- **`401 Invalid or expired authentication token`**: send a fresh Neon Auth JWT (web) or app-session token (Android), or sign in again.
 - **`403 Active <role> account required`**: call `POST /auth/sync` with the correct `role` after signup, or update the user's profile role in the database.
 - **CORS errors on web**: add the browser origin to `CORS_ORIGINS` (comma-separated) and restart the API.
 - **`connection refused` / migration hangs**: ensure PostgreSQL is running and `DATABASE_URL` host/port are reachable; in Docker Compose the backend waits for the `postgres` healthcheck.

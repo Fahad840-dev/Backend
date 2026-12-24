@@ -1,4 +1,4 @@
-from app.api.firebase_auth import get_current_user
+from app.api.auth import get_current_user
 from app.core.database import get_connection
 from app.main import app
 
@@ -195,3 +195,12 @@ def test_resolve_local_user_id_race_keeps_requested_role(client, as_user):
     synced = client.post("/auth/sync", json={"role": "partner"})
     assert synced.status_code == 200
     assert synced.json()["role"] == "partner"
+
+
+def test_malformed_bearer_token_returns_401(client):
+    for token in ("not-a-token", "a.b.c"):
+        response = client.get(
+            "/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 401, response.text

@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.firebase_auth import router as firebase_auth_router
+from app.api.auth import router as auth_router
 from app.api.garage import router as garage_router
 from app.api.emergency import router as emergency_router
 from app.api.mechanic_requests import router as mechanic_router
@@ -48,7 +48,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-app.include_router(firebase_auth_router)
+app.include_router(auth_router)
 app.include_router(garage_router)
 app.include_router(emergency_router)
 app.include_router(mechanic_router)

@@ -23,8 +23,14 @@ class Settings(BaseSettings):
         "http://localhost:5173,http://127.0.0.1:5173,"
         "https://evcare-web.vercel.app"
     )
-    FIREBASE_PROJECT_ID: str = "evca-adce8"
-    FIREBASE_CHECK_REVOKED: bool = False
+    NEON_AUTH_BASE_URL: str = (
+        "https://ep-lingering-surf-bi4ycovi.neonauth.c-5.ap-southeast-1"
+        ".aws.neon.tech/neondb/auth"
+    )
+    NEON_AUTH_JWKS_URL: str = ""
+    NEON_AUTH_TRUSTED_ORIGIN: str = "https://evcare-web.vercel.app"
+    APP_SESSION_TTL_DAYS: int = 30
+    NATIVE_HANDOFF_TTL_SECONDS: int = 120
 
     GOOGLE_ROUTES_API_KEY: str = ""
     MAPS_PROVIDER: str = "haversine"

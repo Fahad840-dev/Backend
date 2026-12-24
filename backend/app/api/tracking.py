@@ -2,7 +2,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from app.core.database import get_connection
-from app.api.firebase_auth import get_current_user, resolve_local_user_id
+from app.api.auth import get_current_user, resolve_local_user_id
 from app.services.maps import get_route
 from app.services.notifications import send_push_to_user
 from app.core.config import get_settings
